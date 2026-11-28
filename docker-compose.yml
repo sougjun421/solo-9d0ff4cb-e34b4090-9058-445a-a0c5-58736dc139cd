@@ -1,0 +1,31 @@
+services:
+  hub:
+    build: .
+    image: vibration-calibration-hub:local
+    container_name: vibration-calibration-hub
+    ports:
+      - "${CALIB_PORT:-8000}:8000"
+    environment:
+      CALIB_DB_PATH: /data/calibration.db
+      CALIB_INITIAL_WEIGHTS: "0.5,0.0,0.0"
+      CALIB_MIN_STATIONS: "2"
+      # Demo controls power /demo and the fault-injection buttons in /docs.
+      # Set to 0 for a deployment that should not expose them.
+      CALIB_DEMO_CONTROLS: "${CALIB_DEMO_CONTROLS:-1}"
+      CALIB_STALE_SETTLEMENT_SECONDS: "300"
+    volumes:
+      - hub-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 5
+
+volumes:
+  hub-data:

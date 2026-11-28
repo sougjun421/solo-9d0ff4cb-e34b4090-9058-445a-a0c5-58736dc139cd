@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>振动校准结算演示</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #16203a;
+    --line: #26324f;
+    --text: #e6ecf7;
+    --muted: #93a3c0;
+    --accent: #4f9cf9;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
+  }
+  header { padding: 28px 24px 12px; max-width: 1180px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  h2 { font-size: 15px; margin: 0 0 12px; color: var(--accent); letter-spacing: .02em; }
+  .sub { color: var(--muted); margin: 0; }
+  .sub code { color: var(--text); }
+  main { max-width: 1180px; margin: 0 auto; padding: 12px 24px 48px; display: grid; gap: 16px; }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input, select {
+    width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
+    background: #0d1526; color: var(--text); font-family: var(--mono); font-size: 13px;
+  }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row > * { flex: 1 1 0; min-width: 110px; }
+  button {
+    border: 1px solid #2c4d7e; background: #1b3a63; color: var(--text);
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px;
+  }
+  button:hover:not(:disabled) { background: #244a7d; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #06203f; font-weight: 600; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  button.danger { border-color: #7a3030; background: #4a1d1d; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .chip {
+    font-family: var(--mono); font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted);
+  }
+  .chip b { color: var(--text); font-weight: 600; }
+  .station-list { display: grid; gap: 8px; margin-top: 12px; }
+  .station {
+    display: grid; grid-template-columns: 84px 1fr auto; gap: 8px; align-items: center;
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: #101a2e;
+  }
+  .station .name { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .station .bar { height: 6px; background: #0a1120; border-radius: 3px; overflow: hidden; }
+  .station .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .5s; }
+  .station.done { border-color: #2f5d47; }
+  .station.done .bar > i { background: var(--ok); }
+  .station.pending .bar > i { background: var(--warn); }
+  .station.failed { border-color: #6b2b2b; }
+  .station.failed .bar > i { background: var(--bad); }
+  .status { font-family: var(--mono); font-size: 11px; color: var(--muted); text-align: right; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; }
+  td.num { text-align: right; }
+  .weights { font-family: var(--mono); font-size: 13px; color: var(--ok); }
+  .empty { color: var(--muted); font-size: 12px; padding: 8px 0; }
+  #log {
+    font-family: var(--mono); font-size: 12px; height: 268px; overflow: auto;
+    background: #0a1120; border: 1px solid var(--line); border-radius: 8px; padding: 10px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .t { color: var(--muted); }
+  .l-ok { color: var(--ok); } .l-bad { color: var(--bad); } .l-warn { color: var(--warn); } .l-in { color: var(--accent); }
+  .hint { font-size: 12px; color: var(--muted); margin: 10px 0 0; }
+  .hint kbd { background: #0d1526; border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; font-family: var(--mono); }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); }
+  .badge.open { color: var(--ok); border-color: #2f5d47; }
+  .badge.closed { color: var(--muted); }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>振动校准 · 总站结算演示</h1>
+  <p class="sub">
+    站点用本地振动读数训练 → 回传样本数与权重增量 → 总站按样本数加权合并。
+    交互式 API 文档：<a href="/docs">/docs</a> · OpenAPI：<a href="/openapi.json">/openapi.json</a>
+  </p>
+</header>
+
+<main>
+  <div class="grid2">
+    <section>
+      <h2>1 · 本轮与在用的参数</h2>
+      <div class="chips" id="roundChips"></div>
+      <div style="margin-top:12px">
+        <div class="badge" id="modelBadge">模型 —</div>
+        <div class="weights" id="modelWeights">—</div>
+      </div>
+      <table style="margin-top:14px">
+        <thead><tr><th>轮</th><th>状态</th><th>基础版本</th><th class="num">回报</th><th>发布版本</th></tr></thead>
+        <tbody id="roundTable"></tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>2 · 站点领取并回报</h2>
+      <div class="row">
+        <div style="flex:0 0 150px"><label>站点</label><input id="station" value="plant-a" /></div>
+        <div style="flex:0 0 120px"><label>样本数</label><input id="samples" type="number" value="100" min="1" /></div>
+        <div><label>增量（逗号分隔，与基础同维）</label><input id="delta" value="0.20,-0.10,0.05" /></div>
+      </div>
+      <div class="btns">
+        <button id="claimBtn">领取基础权重</button>
+        <button id="reportBtn" class="primary">回传回报</button>
+        <button id="listBtn">刷新状态</button>
+      </div>
+      <div class="station-list" id="stationList"></div>
+      <p class="hint">同站同轮只收第一份；原样重传返回原回执（含发布之后）。</p>
+    </section>
+  </div>
+
+  <div class="grid2">
+    <section>
+      <h2>3 · 计算期间继续收件</h2>
+      <div class="row">
+        <div><label>聚合放慢（秒）</label><input id="delay" type="number" value="8" min="0" max="60" step="1" /></div>
+        <div><label>本轮</label><input id="settleRound" type="number" value="1" min="1" /></div>
+        <div><label>模式</label>
+          <select id="mode">
+            <option value="ok">正常结算</option>
+            <option value="fail">注入失败（保留在用模型）</option>
+          </select>
+        </div>
+      </div>
+      <div class="btns">
+        <button id="settleBtn" class="primary">申请结算</button>
+        <button id="burstBtn" class="danger">结算中追加 3 站回报</button>
+      </div>
+      <p class="hint">
+        先点“申请结算”，再点“结算中追加 3 站回报”：聚合还在跑，站点仍能领权重、交回报，
+        最终发布必须包含这些生效前已受理的回报。
+      </p>
+    </section>
+
+    <section>
+      <h2>4 · 事件日志</h2>
+      <div id="log"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { round: 1, model: 1, stations: new Map(), settling: false, logLines: 0 };
+
+function log(msg, cls = "") {
+  const el = $("log");
+  const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  const line = document.createElement("div");
+  line.className = cls;
+  line.innerHTML = `<span class="t">${time}</span>  ${msg}`;
+  el.appendChild(line);
+  el.scrollTop = el.scrollHeight;
+  if (++state.logLines > 400) { el.firstChild?.remove(); state.logLines--; }
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  let body = null;
+  try { body = await response.json(); } catch (_) { /* empty body */ }
+  if (!response.ok) {
+    const detail = body?.detail ?? {};
+    const err = new Error(detail.message || `HTTP ${response.status}`);
+    err.code = detail.code || `http_${response.status}`;
+    err.status = response.status;
+    err.context = detail.context;
+    throw err;
+  }
+  return { body, response };
+}
+
+function fmtVec(vec) { return "[" + vec.map((v) => Number(v).toFixed(4)).join(", ") + "]"; }
+
+function setStation(station, status, ratio) {
+  state.stations.set(station, { status, ratio });
+  renderStations();
+}
+
+function renderStations() {
+  const host = $("stationList");
+  if (state.stations.size === 0) { host.innerHTML = '<div class="empty">还没有站点动作。</div>'; return; }
+  host.innerHTML = "";
+  for (const [station, info] of state.stations) {
+    const card = document.createElement("div");
+    card.className = `station ${info.status}`;
+    const labels = { pending: "聚合中…", done: "已受理", failed: "失败", retrying: "重试中…" };
+    card.innerHTML = `
+      <span class="name">${station}</span>
+      <span class="bar"><i style="width:${Math.round((info.ratio || 0) * 100)}%"></i></span>
+      <span class="status">${labels[info.status] || info.status}</span>`;
+    host.appendChild(card);
+  }
+}
+
+async function refresh() {
+  const { body } = await api("/api/state");
+  state.round = body.current_round.round_no;
+  state.model = body.current_model.version;
+  $("settleRound").value = body.current_round.round_no;
+  const chips = $("roundChips");
+  chips.innerHTML = "";
+  const chip = (text, cls = "") => { const s = document.createElement("span"); s.className = `chip ${cls}`; s.innerHTML = text; chips.appendChild(s); };
+  chip(`轮 <b>${body.current_round.round_no}</b>`);
+  chip(`状态 <b>${body.current_round.status === "collecting" ? "收件中" : "已发布"}</b>`, body.current_round.status === "collecting" ? "" : "closed");
+  chip(`已收回报 <b>${body.current_round.reports_received}</b>`);
+  chip(`基础版本 <b>v${body.current_round.base_model_version}</b>`);
+  $("modelBadge").textContent = `在用模型 v${body.current_model.version} · 样本 ${body.current_model.sample_count}`;
+  $("modelWeights").textContent = fmtVec(body.current_model.weights);
+
+  const table = $("roundTable");
+  table.innerHTML = "";
+  for (const rnd of [...body.rounds].reverse()) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${rnd.round_no}</td>
+      <td>${rnd.status === "collecting" ? '<span class="badge open">收件中</span>' : '<span class="badge closed">已发布</span>'}</td>
+      <td>v${rnd.base_model_version}</td>
+      <td class="num">${rnd.reports_received}</td>
+      <td>${rnd.published_version ? "v" + rnd.published_version : "—"}</td>`;
+    table.appendChild(tr);
+  }
+  return body;
+}
+
+async function claim(station) {
+  const { body } = await api("/api/claim", { method: "POST", body: JSON.stringify({ station_id: station }) });
+  log(`<span class="l-in">领取</span> ${station} → 轮 ${body.round_no} · 基础 v${body.base_model_version} · ${fmtVec(body.base_weights)}`);
+  return body;
+}
+
+async function submitReport(station, samples, delta) {
+  try {
+    const { body, response } = await api("/api/reports", {
+      method: "POST",
+      body: JSON.stringify({ station_id: station, round_no: state.round, sample_count: samples, delta }),
+    });
+    const replayed = response.headers.get("Receipt-Replayed") === "true";
+    log(`<span class="${replayed ? "l-warn" : "l-ok"}">${replayed ? "重放回执" : "受理"}</span> ${station} · 样本 ${body.sample_count} · ${body.receipt_id}`);
+    setStation(station, "done", 1);
+    return body;
+  } catch (err) {
+    if (err.code === "round_closed" || err.code === "duplicate_report") {
+      setStation(station, "failed", 1);
+    } else {
+      state.stations.delete(station);
+      renderStations();
+    }
+    log(`<span class="l-bad">拒收</span> ${station} · ${err.code} · ${err.message}`, "");
+    throw err;
+  }
+}
+
+async function settle(round, simulateFailure, delay) {
+  if (state.settling) return;
+  state.settling = true;
+  $("settleBtn").disabled = true;
+  const started = performance.now();
+  log(`<span class="l-warn">结算开始</span> 轮 ${round}${simulateFailure ? " · 注入失败" : ""}${delay ? ` · 聚合放慢 ${delay}s` : ""}`);
+  try {
+    const { body } = await api("/api/settle", {
+      method: "POST",
+      body: JSON.stringify({ round_no: round, simulate_failure: simulateFailure, aggregation_delay_seconds: delay || null }),
+    });
+    const elapsed = ((performance.now() - started) / 1000).toFixed(1);
+    log(`<span class="l-ok">发布 v${body.published_version}</span> 轮 ${body.round_no} 合并 ${body.included_stations} 站 / ${body.included_samples} 样本 · 聚合期间新增 ${body.late_reports_included} 份 · 用时 ${elapsed}s`);
+  } catch (err) {
+    const context = err.context ? ` · ${JSON.stringify(err.context)}` : "";
+    log(`<span class="l-bad">结算失败</span> ${err.code}${context} · 在用模型与已收回报均保留，可直接重试`, "");
+  } finally {
+    state.settling = false;
+    $("settleBtn").disabled = false;
+    await refresh();
+  }
+}
+
+async function burst() {
+  const base = state.round;
+  const stations = ["plant-x", "plant-y", "plant-z"];
+  const deltas = [[0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.4]];
+  log(`<span class="l-in">结算进行中</span> 追加站点回报到轮 ${base}`);
+  for (let i = 0; i < stations.length; i++) {
+    const station = stations[i];
+    setStation(station, "pending", 0.15);
+    await new Promise((r) => setTimeout(r, 250));
+    try {
+      await claim(station);
+      setStation(station, "pending", 0.55);
+      await new Promise((r) => setTimeout(r, 250));
+      await submitReport(station, 150, deltas[i]);
+    } catch (err) {
+      log(`<span class="l-bad">${station}</span> ${err.code}`, "");
+    }
+  }
+}
+
+function bind() {
+  $("claimBtn").onclick = async () => {
+    try { await claim($("station").value.trim()); await refresh(); } catch (err) { log(`<span class="l-bad">领取失败</span> ${err.message}`, ""); }
+  };
+  $("reportBtn").onclick = async () => {
+    const station = $("station").value.trim();
+    const samples = Number($("samples").value);
+    let delta;
+    try {
+      delta = $("delta").value.split(",").map((v) => Number(v.trim()));
+      if (!delta.length || delta.some((v) => !Number.isFinite(v))) throw new Error("增量格式不正确");
+    } catch (err) { log(`<span class="l-bad">输入错误</span> ${err.message}`, ""); return; }
+    try { await submitReport(station, samples, delta); await refresh(); } catch (_) { await refresh(); }
+  };
+  $("listBtn").onclick = () => refresh().catch((err) => log(err.message, "l-bad"));
+  $("settleBtn").onclick = () => {
+    const round = Number($("settleRound").value);
+    const delay = Number($("delay").value) || 0;
+    return settle(round, $("mode").value === "fail", delay);
+  };
+  $("burstBtn").onclick = () => burst();
+}
+
+window.addEventListener("DOMContentLoaded", async () => {
+  bind();
+  log("演示已就绪。建议顺序：领取 A、B → 各自回报 → 申请结算（放慢 8s）→ 结算中追加回报。");
+  try { await refresh(); } catch (err) { log(`<span class="l-bad">初始化失败</span> ${err.message}`, ""); }
+});
+</script>
+</body>
+</html>
