@@ -84,6 +84,38 @@ CREATE TABLE IF NOT EXISTS claims (
     model_version INTEGER NOT NULL,
     base_weights_json TEXT NOT NULL
 );
+
+-- A round may run a *quota*: the duty officer reserves a fixed number of
+-- training slots with a priority cutoff.  Rows are inserted once and never
+-- modified; the per-station state lives in ``quota_members``.
+CREATE TABLE IF NOT EXISTS quota_configs (
+    round_no         INTEGER PRIMARY KEY,
+    slot_count       INTEGER NOT NULL CHECK (slot_count >= 1),
+    cutoff_at        REAL    NOT NULL,
+    configured_at    REAL    NOT NULL,
+    FOREIGN KEY (round_no) REFERENCES rounds (round_no)
+);
+
+-- One row per station on a quota round's roster.  First-batch stations get a
+-- ``reserved`` row at configuration time; claiming moves it to ``held`` and an
+-- accepted report to ``confirmed``.  Wait-listed stations stay ``waitlisted``
+-- until a claim fills a slot that a no-show first-batch station forfeited.
+CREATE TABLE IF NOT EXISTS quota_members (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_no        INTEGER NOT NULL,
+    station_id      TEXT    NOT NULL,
+    cohort          TEXT    NOT NULL CHECK (cohort IN ('first_batch', 'waitlist')),
+    slot_no         INTEGER,
+    status          TEXT    NOT NULL CHECK (
+                        status IN ('reserved', 'held', 'confirmed', 'forfeited', 'waitlisted')
+                    ),
+    last_round_no   INTEGER,
+    roster_rank     INTEGER NOT NULL,
+    claimed_at      REAL,
+    UNIQUE (round_no, station_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_quota_members_round ON quota_members (round_no);
 """
 
 
@@ -129,6 +161,27 @@ class Settlement:
     error: str | None
     included_stations: int | None
     included_samples: int | None
+
+
+@dataclass(frozen=True)
+class QuotaConfig:
+    round_no: int
+    slot_count: int
+    cutoff_at: float
+    configured_at: float
+
+
+@dataclass(frozen=True)
+class QuotaMember:
+    id: int
+    round_no: int
+    station_id: str
+    cohort: str
+    slot_no: int | None
+    status: str
+    last_round_no: int | None
+    roster_rank: int
+    claimed_at: float | None
 
 
 class Database:
@@ -280,7 +333,12 @@ class Database:
 
     # -- claims -------------------------------------------------------------
     def claim(self, station_id: str, round_no: int | None) -> dict:
-        """Return the base weights of a round and record the claim."""
+        """Return the base weights of a round and record the claim.
+
+        On a quota round the claim doubles as slot reservation.  All writers
+        take ``BEGIN IMMEDIATE``, so concurrent claims are serialized by the
+        database and a free slot can never be handed out twice.
+        """
         conn = self.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -294,6 +352,8 @@ class Database:
                 ).fetchone()
             if rnd is None:
                 raise AppError(404, "unknown_round", f"Round {round_no} does not exist.")
+            now = time.time()
+            quota = self._claim_quota_slot(conn, int(rnd["round_no"]), station_id, now)
             model_row = conn.execute(
                 "SELECT * FROM models WHERE version = ?", (rnd["base_model_version"],)
             ).fetchone()
@@ -301,7 +361,6 @@ class Database:
                 "SELECT COUNT(*) AS n FROM claims WHERE round_no = ? AND station_id = ?",
                 (rnd["round_no"], station_id),
             ).fetchone()["n"]
-            now = time.time()
             conn.execute(
                 "INSERT INTO claims (round_no, station_id, attempt, claimed_at,"
                 " model_version, base_weights_json) VALUES (?, ?, ?, ?, ?, ?)",
@@ -323,6 +382,7 @@ class Database:
                 "accepting_reports": rnd["status"] == "collecting",
                 "claim_count": int(previous) + 1,
                 "claimed_at": now,
+                "quota": quota,
             }
         except Exception:
             if conn.in_transaction:
@@ -330,6 +390,358 @@ class Database:
             raise
         finally:
             conn.close()
+
+    def _claim_quota_slot(
+        self, conn: sqlite3.Connection, round_no: int, station_id: str, now: float
+    ) -> dict | None:
+        """Enforce the quota roster inside an already-open write transaction."""
+        config = conn.execute(
+            "SELECT * FROM quota_configs WHERE round_no = ?", (round_no,)
+        ).fetchone()
+        if config is None:
+            # Rounds without a quota keep the original first-come behaviour.
+            return None
+        member = conn.execute(
+            "SELECT * FROM quota_members WHERE round_no = ? AND station_id = ?",
+            (round_no, station_id),
+        ).fetchone()
+        if member is None:
+            raise AppError(
+                403,
+                "not_on_roster",
+                "This station is not on the training roster for this quota round.",
+                context={"round": round_no, "station_id": station_id},
+            )
+        cutoff = float(config["cutoff_at"])
+        if now >= cutoff:
+            self._forfeit_noshow_slots(conn, round_no)
+            member = conn.execute(
+                "SELECT * FROM quota_members WHERE id = ?", (member["id"],)
+            ).fetchone()
+        phase = "priority" if now < cutoff else "waitlist"
+        if member["cohort"] == "first_batch":
+            if member["status"] == "forfeited":
+                raise AppError(
+                    403,
+                    "quota_cutoff_passed",
+                    "The priority cutoff passed without an accepted report; this slot was"
+                    " forfeited and the station can no longer claim or report this round.",
+                    context={
+                        "round": round_no,
+                        "station_id": station_id,
+                        "cutoff_at": cutoff,
+                    },
+                )
+            if member["status"] == "reserved":
+                # First claim turns the roster reservation into an active hold.
+                conn.execute(
+                    "UPDATE quota_members SET status = 'held', claimed_at = ? WHERE id = ?",
+                    (now, member["id"]),
+                )
+                member = conn.execute(
+                    "SELECT * FROM quota_members WHERE id = ?", (member["id"],)
+                ).fetchone()
+            # ``held`` (claimed, not yet reported) and ``confirmed`` keep their slot;
+            # re-claiming simply reuses the original reservation.
+            return {
+                "slot_no": int(member["slot_no"]),
+                "cohort": "first_batch",
+                "phase": phase,
+                "status": member["status"],
+            }
+        # Wait-listed station.
+        if now < cutoff:
+            raise AppError(
+                409,
+                "quota_priority_phase",
+                "Only first-batch stations may claim before the priority cutoff.",
+                context={
+                    "round": round_no,
+                    "station_id": station_id,
+                    "cutoff_at": cutoff,
+                },
+            )
+        if member["status"] == "waitlisted":
+            slot_no = self._take_free_slot(conn, round_no, int(config["slot_count"]))
+            if slot_no is None:
+                raise AppError(
+                    409,
+                    "no_quota_slot",
+                    "Every quota slot is already taken; no vacancy is available to fill.",
+                    context={"round": round_no, "slot_count": int(config["slot_count"])},
+                )
+            conn.execute(
+                "UPDATE quota_members SET status = 'held', slot_no = ?, claimed_at = ?"
+                " WHERE id = ?",
+                (slot_no, now, member["id"]),
+            )
+            return {
+                "slot_no": slot_no,
+                "cohort": "waitlist",
+                "phase": "waitlist",
+                "status": "held",
+            }
+        # A re-claim by a wait-listed station that already holds a slot reuses it.
+        return {
+            "slot_no": int(member["slot_no"]),
+            "cohort": "waitlist",
+            "phase": "waitlist",
+            "status": member["status"],
+        }
+
+    def _take_free_slot(
+        self, conn: sqlite3.Connection, round_no: int, slot_count: int
+    ) -> int | None:
+        """Return the lowest still-free slot number, or ``None`` when full."""
+        used = {
+            int(row["slot_no"])
+            for row in conn.execute(
+                "SELECT slot_no FROM quota_members WHERE round_no = ? AND slot_no IS NOT NULL",
+                (round_no,),
+            ).fetchall()
+        }
+        for slot_no in range(1, slot_count + 1):
+            if slot_no not in used:
+                return slot_no
+        return None
+
+    def _forfeit_noshow_slots(self, conn: sqlite3.Connection, round_no: int) -> None:
+        """Release first-batch slots that never produced an accepted report.
+
+        Both ``reserved`` (never claimed) and ``held`` (claimed, no report yet)
+        first-batch stations lose their slots once the cutoff has passed.
+        """
+        conn.execute(
+            "UPDATE quota_members SET status = 'forfeited', slot_no = NULL"
+            " WHERE round_no = ? AND cohort = 'first_batch'"
+            " AND status IN ('reserved', 'held')"
+            " AND NOT EXISTS ("
+            "     SELECT 1 FROM reports p"
+            "     WHERE p.round_no = quota_members.round_no"
+            "     AND p.station_id = quota_members.station_id"
+            " )",
+            (round_no,),
+        )
+
+    def _report_quota_gate(
+        self,
+        conn: sqlite3.Connection,
+        round_no: int,
+        station_id: str,
+        now: float,
+    ) -> sqlite3.Row | None:
+        """Decide whether a new report on a quota round may be accepted."""
+        config = conn.execute(
+            "SELECT * FROM quota_configs WHERE round_no = ?", (round_no,)
+        ).fetchone()
+        if config is None:
+            return None
+        member = conn.execute(
+            "SELECT * FROM quota_members WHERE round_no = ? AND station_id = ?",
+            (round_no, station_id),
+        ).fetchone()
+        if member is None:
+            raise AppError(
+                403,
+                "not_on_roster",
+                "This station is not on the training roster for this quota round.",
+                context={"round": round_no, "station_id": station_id},
+            )
+        if now >= float(config["cutoff_at"]):
+            self._forfeit_noshow_slots(conn, round_no)
+            member = conn.execute(
+                "SELECT * FROM quota_members WHERE id = ?", (member["id"],)
+            ).fetchone()
+        if member["status"] in ("reserved", "waitlisted", "forfeited") or member["slot_no"] is None:
+            reason = (
+                "quota_cutoff_passed"
+                if member["status"] == "forfeited"
+                else "no_quota_slot"
+            )
+            raise AppError(
+                409 if reason == "no_quota_slot" else 403,
+                reason,
+                (
+                    "The priority cutoff passed without an accepted report; this station"
+                    " can no longer report this round."
+                    if reason == "quota_cutoff_passed"
+                    else "This station does not hold a claimed quota slot; claim weights before reporting."
+                ),
+                context={
+                    "round": round_no,
+                    "station_id": station_id,
+                    "status": member["status"],
+                    "cutoff_at": float(config["cutoff_at"]),
+                },
+            )
+        return member
+
+    # -- quota configuration ------------------------------------------------
+    def configure_quota(
+        self,
+        *,
+        round_no: int,
+        slot_count: int,
+        cutoff_at: float,
+        roster: Sequence[str],
+        min_stations: int,
+    ) -> tuple[QuotaConfig, list[QuotaMember]]:
+        """Freeze a quota plan for a round before its first claim/report.
+
+        The first batch is selected by each station's most recent round that
+        fed a published model: never-counted stations first, then oldest round,
+        then station id.  The whole plan lands in one write transaction.
+        """
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rnd = conn.execute(
+                "SELECT * FROM rounds WHERE round_no = ?", (round_no,)
+            ).fetchone()
+            if rnd is None:
+                raise AppError(404, "unknown_round", f"Round {round_no} does not exist.")
+            if rnd["status"] != "collecting":
+                raise AppError(
+                    409,
+                    "round_already_published",
+                    f"Round {round_no} is already closed; a quota cannot be configured.",
+                    context={"round": round_no},
+                )
+            existing = conn.execute(
+                "SELECT 1 FROM quota_configs WHERE round_no = ?", (round_no,)
+            ).fetchone()
+            if existing is not None:
+                raise AppError(
+                    409,
+                    "quota_already_configured",
+                    "A quota may be configured at most once per round.",
+                    context={"round": round_no},
+                )
+            if (
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM claims WHERE round_no = ?", (round_no,)
+                ).fetchone()["n"]
+                > 0
+                or conn.execute(
+                    "SELECT COUNT(*) AS n FROM reports WHERE round_no = ?", (round_no,)
+                ).fetchone()["n"]
+                > 0
+            ):
+                raise AppError(
+                    409,
+                    "round_already_active",
+                    "The quota must be configured before the round's first weight claim or report.",
+                    context={"round": round_no},
+                )
+            if slot_count < min_stations:
+                raise AppError(
+                    422,
+                    "invalid_quota",
+                    "The slot count must be at least the settlement threshold.",
+                    context={"slot_count": slot_count, "required_min_stations": min_stations},
+                )
+            if len(roster) < slot_count:
+                raise AppError(
+                    422,
+                    "invalid_quota",
+                    "The roster must contain at least as many stations as there are slots.",
+                    context={"roster_size": len(roster), "slot_count": slot_count},
+                )
+            if cutoff_at <= time.time():
+                raise AppError(
+                    422,
+                    "invalid_quota",
+                    "The priority cutoff must lie in the future.",
+                    context={"cutoff_at": cutoff_at},
+                )
+            history = self._station_history(conn)
+            never_counted = sorted(station for station in roster if station not in history)
+            counted = sorted(
+                (station for station in roster if station in history),
+                key=lambda station: (history[station], station),
+            )
+            ordered = never_counted + counted
+            first_batch_stations = set(ordered[:slot_count])
+            now = time.time()
+            conn.execute(
+                "INSERT INTO quota_configs (round_no, slot_count, cutoff_at, configured_at)"
+                " VALUES (?, ?, ?, ?)",
+                (round_no, slot_count, cutoff_at, now),
+            )
+            members: list[QuotaMember] = []
+            for rank, station in enumerate(ordered):
+                in_first_batch = station in first_batch_stations
+                conn.execute(
+                    "INSERT INTO quota_members (round_no, station_id, cohort, slot_no,"
+                    " status, last_round_no, roster_rank, claimed_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                    (
+                        round_no,
+                        station,
+                        "first_batch" if in_first_batch else "waitlist",
+                        rank + 1 if in_first_batch else None,
+                        "reserved" if in_first_batch else "waitlisted",
+                        history.get(station),
+                        rank,
+                    ),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        return self.quota_config(round_no)
+
+    def _station_history(self, conn: sqlite3.Connection) -> dict[str, int]:
+        """Most recent round whose report fed a published model, per station."""
+        rows = conn.execute(
+            "SELECT p.station_id AS station_id, MAX(p.round_no) AS last_round"
+            " FROM reports p JOIN rounds r ON r.round_no = p.round_no"
+            " WHERE r.status = 'published'"
+            " GROUP BY p.station_id"
+        ).fetchall()
+        return {row["station_id"]: int(row["last_round"]) for row in rows}
+
+    def apply_cutoff_forfeitures(self, round_no: int) -> None:
+        """Apply cutoff forfeitures from a read path so views never look stale."""
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            config = conn.execute(
+                "SELECT cutoff_at FROM quota_configs WHERE round_no = ?", (round_no,)
+            ).fetchone()
+            if config is not None and time.time() >= float(config["cutoff_at"]):
+                self._forfeit_noshow_slots(conn, round_no)
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def quota_config(self, round_no: int) -> tuple[QuotaConfig, list[QuotaMember]]:
+        conn = self.connect()
+        try:
+            config_row = conn.execute(
+                "SELECT * FROM quota_configs WHERE round_no = ?", (round_no,)
+            ).fetchone()
+            if config_row is None:
+                raise AppError(
+                    404,
+                    "quota_not_configured",
+                    f"Round {round_no} has no quota configured.",
+                    context={"round": round_no},
+                )
+            member_rows = conn.execute(
+                "SELECT * FROM quota_members WHERE round_no = ? ORDER BY roster_rank",
+                (round_no,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return _quota_config(config_row), [_quota_member(row) for row in member_rows]
 
     # -- report ingestion ---------------------------------------------------
     def submit_report(
@@ -384,6 +796,8 @@ class Database:
                     f"Round {round_no} is no longer accepting reports.",
                     context={"round": round_no, "round_status": rnd["status"]},
                 )
+            now = time.time()
+            quota_member = self._report_quota_gate(conn, round_no, station_id, now)
             base = conn.execute(
                 "SELECT * FROM models WHERE version = ?", (rnd["base_model_version"],)
             ).fetchone()
@@ -395,7 +809,6 @@ class Database:
                     f"Expected a delta of dimension {len(base_weights)}.",
                     context={"expected": len(base_weights), "received": len(delta)},
                 )
-            now = time.time()
             cur = conn.execute(
                 "INSERT INTO reports (station_id, round_no, body_fingerprint,"
                 " sample_count, delta_json, received_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -408,6 +821,13 @@ class Database:
                     now,
                 ),
             )
+            if quota_member is not None:
+                # The accepted report occupies the claimed slot permanently.
+                conn.execute(
+                    "UPDATE quota_members SET status = 'confirmed'"
+                    " WHERE id = ? AND status IN ('held', 'confirmed')",
+                    (quota_member["id"],),
+                )
             row = conn.execute(
                 "SELECT * FROM reports WHERE id = ?", (cur.lastrowid,)
             ).fetchone()
@@ -708,4 +1128,27 @@ def _settlement(row: sqlite3.Row) -> Settlement:
         error=row["error"],
         included_stations=row["included_stations"],
         included_samples=row["included_samples"],
+    )
+
+
+def _quota_config(row: sqlite3.Row) -> QuotaConfig:
+    return QuotaConfig(
+        round_no=int(row["round_no"]),
+        slot_count=int(row["slot_count"]),
+        cutoff_at=float(row["cutoff_at"]),
+        configured_at=float(row["configured_at"]),
+    )
+
+
+def _quota_member(row: sqlite3.Row) -> QuotaMember:
+    return QuotaMember(
+        id=int(row["id"]),
+        round_no=int(row["round_no"]),
+        station_id=row["station_id"],
+        cohort=row["cohort"],
+        slot_no=None if row["slot_no"] is None else int(row["slot_no"]),
+        status=row["status"],
+        last_round_no=None if row["last_round_no"] is None else int(row["last_round_no"]),
+        roster_rank=int(row["roster_rank"]),
+        claimed_at=row["claimed_at"],
     )

@@ -56,6 +56,76 @@ class SettlementService:
     def claim(self, station_id: str, round_no: int | None) -> dict[str, Any]:
         return self.db.claim(station_id, round_no)
 
+    # -- quota --------------------------------------------------------------
+    def configure_quota(
+        self,
+        *,
+        round_no: int | None,
+        slot_count: int,
+        cutoff_at: float,
+        roster: list[str],
+    ) -> dict[str, Any]:
+        if round_no is None:
+            round_no = self.db.current_round().round_no
+        _, members = self.db.configure_quota(
+            round_no=round_no,
+            slot_count=slot_count,
+            cutoff_at=cutoff_at,
+            roster=roster,
+            min_stations=self.min_stations,
+        )
+        return self.quota_state(round_no)
+
+    def quota_state(self, round_no: int) -> dict[str, Any]:
+        """Render the quota plan, including slot counts derived from the members."""
+        if self.db.round(round_no) is None:
+            raise AppError(404, "unknown_round", f"Round {round_no} does not exist.")
+        # Hub acceptance time drives expiry: once the cutoff has passed, fold
+        # no-show first-batch slots before rendering the view.
+        self.db.apply_cutoff_forfeitures(round_no)
+        config, members = self.db.quota_config(round_no)
+        now = time.time()
+        phase = "priority" if now < config.cutoff_at else "waitlist"
+        first_batch = [member for member in members if member.cohort == "first_batch"]
+        waitlist = [member for member in members if member.cohort == "waitlist"]
+
+        def _member_out(member) -> dict[str, Any]:
+            return {
+                "station_id": member.station_id,
+                "cohort": member.cohort,
+                "slot_no": member.slot_no,
+                "status": member.status,
+                "last_counted_round": member.last_round_no,
+                "roster_rank": member.roster_rank,
+            }
+
+        confirmed = [m for m in members if m.status == "confirmed"]
+        held = [m for m in members if m.status == "held"]
+        reserved = [m for m in members if m.status == "reserved"]
+        forfeited = [m for m in members if m.status == "forfeited"]
+        # Before the cutoff every first-batch slot is still promised (reserved,
+        # held or confirmed), so no vacancy exists yet. After the cutoff the
+        # reservation is gone: forfeited slots are free vacancies the waitlist
+        # fills, and only held/confirmed slots remain occupied.
+        if phase == "priority":
+            occupied = len(confirmed) + len(held) + len(reserved)
+        else:
+            occupied = len(confirmed) + len(held)
+        return {
+            "round_no": config.round_no,
+            "slot_count": config.slot_count,
+            "cutoff_at": iso(config.cutoff_at),
+            "configured_at": iso(config.configured_at),
+            "phase": phase,
+            "confirmed_slots": len(confirmed),
+            "held_slots": len(held),
+            "reserved_slots": len(reserved),
+            "forfeited_slots": len(forfeited),
+            "free_slots": config.slot_count - occupied,
+            "first_batch": [_member_out(member) for member in first_batch],
+            "waitlist": [_member_out(member) for member in waitlist],
+        }
+
     # -- reports ------------------------------------------------------------
     def submit_report(
         self,

@@ -11,6 +11,8 @@ from .schemas import (
     ClaimRequest,
     ClaimResponse,
     ModelOut,
+    QuotaConfigureRequest,
+    QuotaOut,
     Receipt,
     ReportOut,
     ReportRequest,
@@ -60,11 +62,15 @@ def _model_out(model) -> ModelOut:
     description=(
         "A station asks for the current round and receives the base parameter vector "
         "plus the round number it must quote when returning its local delta. Calling "
-        "again is harmless; every claim is recorded for auditing."
+        "again is harmless; every claim is recorded for auditing. On a quota round the "
+        "claim also reserves (or reuses) a training slot: before the priority cutoff "
+        "only first-batch stations may claim, afterwards wait-listed stations fill "
+        "forfeited vacancies, first come first served."
     ),
 )
 def claim(payload: ClaimRequest, service: ServiceDep) -> ClaimResponse:
     claimed = service.claim(payload.station_id, payload.round_no)
+    quota = claimed.get("quota")
     return ClaimResponse(
         round_no=claimed["round_no"],
         station_id=claimed["station_id"],
@@ -73,7 +79,44 @@ def claim(payload: ClaimRequest, service: ServiceDep) -> ClaimResponse:
         accepting_reports=claimed["accepting_reports"],
         claim_count=claimed["claim_count"],
         claimed_at=iso(claimed["claimed_at"]),
+        quota_slot_no=None if quota is None else quota["slot_no"],
+        quota_cohort=None if quota is None else quota["cohort"],
+        quota_phase=None if quota is None else quota["phase"],
     )
+
+
+@router.post(
+    "/rounds/{round_no}/quota",
+    response_model=QuotaOut,
+    status_code=201,
+    summary="Configure a round's training quota once, before any claim or report",
+    description=(
+        "The duty officer reserves training opportunities for stations that have not "
+        "participated recently. The body sets the slot count (at least "
+        "CALIB_MIN_STATIONS), an explicit ISO-8601 priority cutoff, and the candidate "
+        "roster. The first batch is chosen by each station's most recent round that "
+        "was counted into a published model: never-counted stations come first, then "
+        "the oldest rounds, ties broken by station id. Allowed at most once per round "
+        "and only before the round's first weight claim or report."
+    ),
+)
+def configure_quota(round_no: int, payload: QuotaConfigureRequest, service: ServiceDep) -> QuotaOut:
+    state = service.configure_quota(
+        round_no=round_no,
+        slot_count=payload.slot_count,
+        cutoff_at=payload.cutoff_at.timestamp(),
+        roster=payload.roster,
+    )
+    return QuotaOut(**state)
+
+
+@router.get(
+    "/rounds/{round_no}/quota",
+    response_model=QuotaOut,
+    summary="Inspect a round's quota plan and current slot state",
+)
+def get_quota(round_no: int, service: ServiceDep) -> QuotaOut:
+    return QuotaOut(**service.quota_state(round_no))
 
 
 @router.post(

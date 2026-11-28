@@ -45,6 +45,95 @@ class ClaimResponse(BaseModel):
     accepting_reports: bool
     claim_count: int
     claimed_at: str
+    quota_slot_no: int | None = Field(
+        default=None,
+        description="Reserved quota slot on a quota round; null when the round has no quota.",
+    )
+    quota_cohort: str | None = Field(
+        default=None, description="first_batch or waitlist on a quota round."
+    )
+    quota_phase: str | None = Field(
+        default=None, description="priority (before cutoff) or waitlist (after cutoff)."
+    )
+
+
+class QuotaConfigureRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "slot_count": 2,
+                "cutoff_at": "2030-01-01T00:00:00Z",
+                "roster": ["plant-a", "plant-b", "plant-c", "plant-d"],
+            }
+        },
+    )
+
+    slot_count: int = Field(
+        ge=1,
+        description=(
+            "Number of training slots reserved for the round. Must be at least the"
+            " settlement threshold (CALIB_MIN_STATIONS)."
+        ),
+    )
+    cutoff_at: datetime = Field(
+        description=(
+            "Priority cutoff as an explicit ISO-8601 instant with timezone offset"
+            " (e.g. 2030-01-01T00:00:00Z). Hub acceptance time decides expiry."
+        )
+    )
+    roster: list[str] = Field(
+        min_length=1,
+        max_length=1000,
+        description=(
+            "Candidate stations. The first slot_count stations form the first batch,"
+            " ordered by most recent round counted into a published model (never"
+            " counted first, then oldest round, then station id); the rest waitlist."
+        ),
+    )
+
+    @field_validator("cutoff_at")
+    @classmethod
+    def _cutoff_must_be_aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("cutoff_at must carry an explicit timezone, e.g. 2030-01-01T00:00:00Z")
+        return value
+
+    @field_validator("roster")
+    @classmethod
+    def _normalize_and_deduplicate_roster(cls, value: list[str]) -> list[str]:
+        normalized = [item.strip() for item in value]
+        if any(not item for item in normalized):
+            raise ValueError("roster station ids must not be blank")
+        if any(len(item) > 128 for item in normalized):
+            raise ValueError("roster station ids must be at most 128 characters")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("roster must not contain duplicate station ids")
+        return normalized
+
+
+class QuotaMemberOut(BaseModel):
+    station_id: str
+    cohort: str
+    slot_no: int | None
+    status: str
+    last_counted_round: int | None
+    roster_rank: int
+
+
+class QuotaOut(BaseModel):
+    round_no: int
+    slot_count: int
+    cutoff_at: str
+    configured_at: str
+    phase: str = Field(description="priority before the cutoff, waitlist afterwards.")
+    confirmed_slots: int
+    held_slots: int = Field(description="Claimed first-batch or waitlist slots without an accepted report yet.")
+    reserved_slots: int = Field(description="First-batch slots still unclaimed during the priority phase.")
+    forfeited_slots: int
+    free_slots: int
+    first_batch: list[QuotaMemberOut]
+    waitlist: list[QuotaMemberOut]
 
 
 class ReportRequest(BaseModel):

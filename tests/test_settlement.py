@@ -252,6 +252,9 @@ def test_openapi_documents_the_endpoints(client: TestClient) -> None:
     for path in ("/api/claim", "/api/reports", "/api/settle", "/api/state"):
         assert path in spec["paths"]
     assert spec["info"]["title"] == "Federated Vibration Calibration Hub"
+    # The quota configuration and inspection endpoints are part of the contract.
+    assert "/api/rounds/{round_no}/quota" in spec["paths"]
+    assert {"get", "post"} <= set(spec["paths"]["/api/rounds/{round_no}/quota"])
 
 
 def test_validation_errors_use_the_same_envelope(client: TestClient) -> None:

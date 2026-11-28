@@ -301,6 +301,174 @@ def main() -> int:
         attempts,
     )
 
+    # -- Quota round: reserved slots, priority cutoff and waitlist fill ----
+    # Everything so far ran on rounds without a quota; the newly opened round
+    # gets one, exercising the whole feature over real TCP.
+    from datetime import datetime, timedelta, timezone
+
+    status, state, _ = call("GET", "/api/state")
+    q_round = state["current_round"]["round_no"]
+    cutoff = (
+        (datetime.now(timezone.utc) + timedelta(seconds=1))
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+    q_stations = [f"q-{stamp}-fb1", f"q-{stamp}-fb2", f"q-{stamp}-w1", f"q-{stamp}-w2"]
+    status, quota, _ = call(
+        "POST",
+        f"/api/rounds/{q_round}/quota",
+        {"slot_count": 2, "cutoff_at": cutoff, "roster": q_stations},
+    )
+    check(
+        "quota configured: 2 first-batch slots, 2 wait-listed",
+        status == 201
+        and [m["station_id"] for m in quota["first_batch"]] == q_stations[:2]
+        and [m["station_id"] for m in quota["waitlist"]] == q_stations[2:]
+        and quota["phase"] == "priority"
+        and quota["reserved_slots"] == 2,
+        (status, quota),
+    )
+
+    status, double_config, _ = call(
+        "POST",
+        f"/api/rounds/{q_round}/quota",
+        {"slot_count": 2, "cutoff_at": cutoff, "roster": q_stations},
+    )
+    check(
+        "a second quota configuration is refused (409)",
+        status == 409 and double_config["detail"]["code"] == "quota_already_configured",
+        (status, double_config),
+    )
+
+    status, early_waiter, _ = call("POST", "/api/claim", {"station_id": q_stations[2]})
+    check(
+        "waitlist cannot claim before the cutoff",
+        status == 409 and early_waiter["detail"]["code"] == "quota_priority_phase",
+        (status, early_waiter),
+    )
+    status, outsider, _ = call("POST", "/api/claim", {"station_id": f"q-{stamp}-x"})
+    check(
+        "stations off the roster cannot claim",
+        status == 403 and outsider["detail"]["code"] == "not_on_roster",
+        (status, outsider),
+    )
+
+    # fb1 claims and reports in time; fb2 only claims and stays a no-show.
+    status, claim1, _ = call("POST", "/api/claim", {"station_id": q_stations[0]})
+    check(
+        "first-batch claim reserves slot 1",
+        status == 200 and claim1["quota_slot_no"] == 1 and claim1["quota_cohort"] == "first_batch",
+        (status, claim1),
+    )
+    status, _, _ = call(
+        "POST",
+        "/api/reports",
+        {
+            "station_id": q_stations[0],
+            "round_no": q_round,
+            "sample_count": 100,
+            "delta": [0.1] * dimension,
+        },
+    )
+    check("first-batch report accepted before cutoff", status == 201, status)
+    status, claim2, _ = call("POST", "/api/claim", {"station_id": q_stations[1]})
+    check("first-batch no-show claims slot 2", status == 200 and claim2["quota_slot_no"] == 2, claim2)
+
+    time.sleep(1.1)  # cross the priority cutoff (hub acceptance time decides)
+
+    status, noshow_report, _ = call(
+        "POST",
+        "/api/reports",
+        {
+            "station_id": q_stations[1],
+            "round_no": q_round,
+            "sample_count": 50,
+            "delta": [0.2] * dimension,
+        },
+    )
+    check(
+        "no-show first-batch report after cutoff is rejected",
+        status == 403 and noshow_report["detail"]["code"] == "quota_cutoff_passed",
+        (status, noshow_report),
+    )
+    status, noshow_claim, _ = call("POST", "/api/claim", {"station_id": q_stations[1]})
+    check(
+        "forfeited first-batch station cannot re-claim",
+        status == 403 and noshow_claim["detail"]["code"] == "quota_cutoff_passed",
+        (status, noshow_claim),
+    )
+
+    # Two wait-listed stations race for the single forfeited slot.
+    race: dict = {}
+
+    def waitlist_claim(station: str) -> None:
+        race[station] = call("POST", "/api/claim", {"station_id": station})
+
+    workers = [
+        threading.Thread(target=waitlist_claim, args=(q_stations[2],)),
+        threading.Thread(target=waitlist_claim, args=(q_stations[3],)),
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=20)
+    winners = [station for station, (code, body, _) in race.items() if code == 200]
+    losers = [
+        station
+        for station, (code, body, _) in race.items()
+        if code == 409 and body["detail"]["code"] == "no_quota_slot"
+    ]
+    check(
+        "concurrent waitlist claims: exactly one wins the last slot",
+        len(winners) == 1 and len(losers) == 1,
+        {station: result[0] for station, result in race.items()},
+    )
+
+    status, quota, _ = call("GET", f"/api/rounds/{q_round}/quota")
+    check(
+        "quota view shows one confirmed, one forfeited and no free slot",
+        status == 200
+        and quota["phase"] == "waitlist"
+        and quota["confirmed_slots"] == 1
+        and quota["forfeited_slots"] == 1
+        and quota["free_slots"] == 0,
+        quota,
+    )
+
+    status, winner_receipt, _ = call(
+        "POST",
+        "/api/reports",
+        {
+            "station_id": winners[0],
+            "round_no": q_round,
+            "sample_count": 200,
+            "delta": [0.05] * dimension,
+        },
+    )
+    check("waitlist winner reports against the earned slot", status == 201, (status, winner_receipt))
+    status, loser_report, _ = call(
+        "POST",
+        "/api/reports",
+        {
+            "station_id": losers[0],
+            "round_no": q_round,
+            "sample_count": 200,
+            "delta": [0.05] * dimension,
+        },
+    )
+    check(
+        "waitlist loser cannot report without a slot",
+        status == 409 and loser_report["detail"]["code"] == "no_quota_slot",
+        (status, loser_report),
+    )
+
+    status, settled_quota, _ = call("POST", "/api/settle", {"round_no": q_round})
+    check(
+        "quota round settles with the two slot-holding stations",
+        status == 200 and settled_quota["included_stations"] == 2,
+        (status, settled_quota),
+    )
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} check(s) failed: {FAILURES}")
